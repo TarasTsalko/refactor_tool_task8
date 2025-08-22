@@ -42,30 +42,43 @@ void RefactorHandler::handle_nv_dtor(const CXXDestructorDecl *Dtor, DiagnosticsE
 
     const auto *Parent = Dtor->getParent();
 
-    // Перебираем все базовые классы
     for (const auto &BaseSpecifier : Parent->bases()) {
         const Type *BaseType = BaseSpecifier.getType().getTypePtrOrNull();
         if (!BaseType)
             continue;
 
         const CXXRecordDecl *BaseRecord = BaseType->getAsCXXRecordDecl();
-        if (!BaseRecord)
+        if (!BaseRecord || !BaseRecord->hasDefinition())
             continue;
 
-        // Получаем деструктор базового класса
         const CXXDestructorDecl *BaseDtor = BaseRecord->getDestructor();
 
-        // Если у базового класса нет деструктора — значит, он не virtual
-        // Если есть — проверим, virtual ли он
-        if (!BaseDtor || !BaseDtor->isVirtual()) {
-            unsigned DiagID = Diag.getCustomDiagID(
-                DiagnosticsEngine::Remark, "базовый класс '%0' не имеет виртуального деструктора, что может привести к "
-                                           "undefined behaviour при удалении через базовый указатель");
-            if (BaseDtor)
-                Diag.Report(BaseDtor->getLocation(), DiagID) << BaseRecord->getName();
-            else
-                Diag.Report(BaseRecord->getLocation(), DiagID) << BaseRecord->getName();
+        // Проверяем, виртуальный ли деструктор у базового класса
+        const bool isVirtual = BaseDtor && BaseDtor->isVirtual();
+
+        if (isVirtual)
+            continue;
+
+        SourceLocation Loc = BaseRecord->getLocation();
+        if (Loc.isInvalid())
+            continue;
+
+        // Используем offset как уникальный идентификатор
+        unsigned RawLoc = Loc.getRawEncoding();
+
+        // Проверяем, не вывели ли мы уже предупреждение для этого базового класса
+        if (virtualDtorLocations.find(RawLoc) != virtualDtorLocations.end()) {
+            continue;  // уже обработано
         }
+
+        // Добавляем в set, чтобы не обрабатывать снова
+        virtualDtorLocations.insert(RawLoc);
+
+        unsigned DiagID = Diag.getCustomDiagID(DiagnosticsEngine::Remark,
+                                               "базовый класс '%0' не имеет виртуального деструктора, что может "
+                                               "привести к undefined behaviour при удалении через базовый указатель");
+
+        Diag.Report(Loc, DiagID) << BaseRecord->getName();
     }
 }
 
