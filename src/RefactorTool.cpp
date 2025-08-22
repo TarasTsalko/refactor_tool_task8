@@ -71,9 +71,25 @@ void RefactorHandler::handle_nv_dtor(const CXXDestructorDecl *Dtor, DiagnosticsE
 
 // todo: необходимо реализовать обработку случая отсутствие override
 void RefactorHandler::handle_miss_override(const CXXMethodDecl *Method, DiagnosticsEngine &Diag, SourceManager &SM) {
-    // Реализуйте Ваш код ниже
-    const unsigned DiagID = Diag.getCustomDiagID(DiagnosticsEngine::Remark, "Объявлен метод");
-    Diag.Report(Method->getLocation(), DiagID);
+    const CXXRecordDecl *Class = dyn_cast<CXXRecordDecl>(Method->getDeclContext());
+    if (!Class || !Class->hasDefinition())
+        return;
+
+    const auto *Destructor = dyn_cast<CXXDestructorDecl>(Method);
+    unsigned DiagID;
+    if (!Destructor || !Destructor->isImplicit()) {
+        DiagID = Diag.getCustomDiagID(DiagnosticsEngine::Remark,
+                                      "Объявлен переопределяет виртуальный метод, но не помечен override");
+        Diag.Report(Method->getLocation(), DiagID);
+    } else {
+        DiagID = Diag.getCustomDiagID(DiagnosticsEngine::Remark,
+                                      "Класс наследуется от базового класса с виртуальным деструктором.\n"
+                                      "Деструктор должен быть явно объявлен с использованием спецификатора override.");
+
+        // DiagID = Diag.getCustomDiagID(DiagnosticsEngine::Remark, "Класс наследуется от базового класса с виртуальным
+        // деструктором.Деструктор должен быть явно объявлен с использованием спецификатора override.");
+        Diag.Report(Class->getLocation(), DiagID);
+    }
 }
 
 // todo: необходимо реализовать обработку случая отсутствие & в range-for
@@ -101,8 +117,11 @@ auto NvDtorMatcher() {
 }
 
 auto NoOverrideMatcher() {
-    // todo: замените код ниже, на свою реализацию, необходимо реализовать матчеры для поиска методов без override
-    return cxxMethodDecl().bind("methodDecl");
+
+    return cxxMethodDecl(isExpansionInMainFile(), isOverride(), unless(hasAttr(attr::Override)), isDefinition(),
+                         ofClass(cxxRecordDecl(isDefinition(), unless(isImplicit()), unless(isTemplateInstantiation()),
+                                               unless(isLambda()))))
+        .bind("methodDecl");
 }
 
 auto NoRefConstVarInRangeLoopMatcher() {
