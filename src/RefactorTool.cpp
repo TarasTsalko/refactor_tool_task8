@@ -94,6 +94,14 @@ void RefactorHandler::handle_miss_override(const CXXMethodDecl *Method, Diagnost
 
 // todo: необходимо реализовать обработку случая отсутствие & в range-for
 void RefactorHandler::handle_crange_for(const VarDecl *LoopVar, DiagnosticsEngine &Diag, SourceManager &SM) {
+
+    QualType VarType = LoopVar->getType();
+    QualType PointeeType = VarType.getNonReferenceType();
+    const Type *PointeeTy = PointeeType.getTypePtrOrNull();
+
+    if (PointeeTy && PointeeTy->isFundamentalType())
+        return;
+
     // Реализуйте Ваш код ниже
     const unsigned DiagID = Diag.getCustomDiagID(DiagnosticsEngine::Remark, "Объявлена переменная");
     Diag.Report(LoopVar->getLocation(), DiagID);
@@ -126,7 +134,8 @@ auto NoOverrideMatcher() {
 
 auto NoRefConstVarInRangeLoopMatcher() {
     // todo: замените код ниже, на свою реализацию, необходимо реализовать матчеры для поиска range-for без &
-    return varDecl().bind("VarDecl");
+    return cxxForRangeStmt(isExpansionInMainFile(),
+                           hasLoopVariable(varDecl(hasType(qualType(unless(referenceType())))).bind("VarDecl")));
 }
 
 // Конструктор принимает Rewriter для изменения кода.
