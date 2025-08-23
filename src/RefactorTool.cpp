@@ -35,51 +35,6 @@ void RefactorHandler::run(const MatchFinder::MatchResult &Result) {
     }
 }
 
-// todo: необходимо реализовать обработку случая невиртуального деструктора
-void RefactorHandler::handle_nv_dtor(const CXXDestructorDecl *Dtor, DiagnosticsEngine &Diag, SourceManager &SM) {
-
-    const auto *Parent = Dtor->getParent();
-
-    for (const auto &BaseSpecifier : Parent->bases()) {
-        const Type *BaseType = BaseSpecifier.getType().getTypePtrOrNull();
-        if (!BaseType)
-            continue;
-
-        const CXXRecordDecl *BaseRecord = BaseType->getAsCXXRecordDecl();
-        if (!BaseRecord || !BaseRecord->hasDefinition())
-            continue;
-
-        const CXXDestructorDecl *BaseDtor = BaseRecord->getDestructor();
-
-        // Проверяем, виртуальный ли деструктор у базового класса
-        const bool isVirtual = BaseDtor && BaseDtor->isVirtual();
-
-        if (isVirtual)
-            continue;
-
-        SourceLocation Loc = BaseRecord->getLocation();
-        if (Loc.isInvalid())
-            continue;
-
-        // Используем offset как уникальный идентификатор
-        unsigned RawLoc = Loc.getRawEncoding();
-
-        // Проверяем, не вывели ли мы уже предупреждение для этого базового класса
-        if (virtualDtorLocations.find(RawLoc) != virtualDtorLocations.end()) {
-            continue;  // уже обработано
-        }
-
-        // Добавляем в set, чтобы не обрабатывать снова
-        virtualDtorLocations.insert(RawLoc);
-
-        unsigned DiagID = Diag.getCustomDiagID(DiagnosticsEngine::Remark,
-                                               "базовый класс '%0' не имеет виртуального деструктора, что может "
-                                               "привести к undefined behaviour при удалении через базовый указатель");
-
-        Diag.Report(Loc, DiagID) << BaseRecord->getName();
-    }
-}
-
 SourceLocation findOverrideInsertionLoc(const CXXMethodDecl *Method, const SourceManager &SM, const LangOptions &LO) {
     SourceLocation StartLoc = Method->getNameInfo().getEndLoc();
     SourceLocation EndLoc = Method->getSourceRange().getEnd();
@@ -203,6 +158,77 @@ std::string generateDestructorDeclaration(const CXXRecordDecl *Class) {
     return "\n    ~" + Name + "() override = default;";
 }
 
+// todo: необходимо реализовать обработку случая невиртуального деструктора
+void RefactorHandler::handle_nv_dtor(const CXXDestructorDecl *Dtor, DiagnosticsEngine &Diag, SourceManager &SM) {
+
+    const auto *Parent = Dtor->getParent();
+
+    for (const auto &BaseSpecifier : Parent->bases()) {
+        const Type *BaseType = BaseSpecifier.getType().getTypePtrOrNull();
+        if (!BaseType)
+            continue;
+
+        const CXXRecordDecl *BaseRecord = BaseType->getAsCXXRecordDecl();
+        if (!BaseRecord || !BaseRecord->hasDefinition())
+            continue;
+
+        const CXXDestructorDecl *BaseDtor = BaseRecord->getDestructor();
+
+        // Проверяем, виртуальный ли деструктор у базового класса
+        const bool isVirtual = BaseDtor && BaseDtor->isVirtual();
+
+        if (isVirtual)
+            continue;
+
+        SourceLocation Loc = BaseRecord->getLocation();
+        if (Loc.isInvalid())
+            continue;
+
+        // Используем offset как уникальный идентификатор
+        const unsigned RawLoc = Loc.getRawEncoding();
+
+        // Проверяем, не вывели ли мы уже предупреждение для этого базового класса
+        if (virtualDtorLocations.find(RawLoc) != virtualDtorLocations.end()) {
+            continue;  // уже обработано
+        }
+
+        // Добавляем в set, чтобы не обрабатывать снова
+        virtualDtorLocations.insert(RawLoc);
+
+        // === Исправление ===
+        const SourceLocation InsertLoc = findInsertionLocForDestructor(BaseRecord, SM, Rewrite.getLangOpts());
+
+        if (!InsertLoc.isValid()) {
+            continue;
+        }
+
+        bool failed;
+        if (!BaseDtor) {
+            // Деструктора нет → добавляем: virtual ~ClassName() = default;
+            std::string fixText = "virtual ~" + BaseRecord->getNameAsString() + "() = default;";
+            failed = Rewrite.InsertText(InsertLoc, fixText, /*InsertAfter=*/true, /*IndentNewLines=*/true);
+            if (failed) {
+                llvm::errs() << "Ошибка вставки деструктора в класс '" << BaseRecord->getName() << "'\n";
+            }
+        } else {
+            // Деструктор есть, но не virtual → добавляем `virtual` перед ним
+            SourceLocation DtorStartLoc = BaseDtor->getBeginLoc();
+            if (DtorStartLoc.isValid()) {
+                // Вставляем `virtual ` в начало объявления деструктора
+                failed = Rewrite.InsertText(BaseDtor->getBeginLoc(), "virtual ", /*InsertAfter=*/false);
+                if (failed)
+                    llvm::errs() << "Ошибка вставки 'virtual' в деструктор класса '" << BaseRecord->getName() << "'\n";
+            }
+        }
+
+        unsigned DiagID = Diag.getCustomDiagID(DiagnosticsEngine::Remark,
+                                               "базовый класс '%0' не имеет виртуального деструктора, что может "
+                                               "привести к undefined behaviour при удалении через базовый указатель");
+
+        Diag.Report(Loc, DiagID) << BaseRecord->getName();
+    }
+}
+
 // todo: необходимо реализовать обработку случая отсутствие override
 void RefactorHandler::handle_miss_override(const CXXMethodDecl *Method, DiagnosticsEngine &Diag, SourceManager &SM) {
     const CXXRecordDecl *Class = dyn_cast<CXXRecordDecl>(Method->getDeclContext());
@@ -281,7 +307,7 @@ void RefactorHandler::handle_crange_for(const VarDecl *LoopVar, DiagnosticsEngin
 
     const bool failed = Rewrite.InsertText(InsertLoc, suffix, /*InsertAfter=*/true, /*IndentNewLines=*/true);
     // по документации, то true это ошибка
-    if (failed){
+    if (failed) {
         llvm::errs() << "Не удалось вставить квалификатор ссылки для переменной цикла '" << LoopVar->getName() << "'\n";
         return;
     }
