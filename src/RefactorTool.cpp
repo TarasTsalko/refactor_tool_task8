@@ -279,10 +279,12 @@ void RefactorHandler::handle_crange_for(const VarDecl *LoopVar, DiagnosticsEngin
     // Определяем, нужно ли добавлять 'const': если тип уже const-qualified — не добавляем
     const std::string suffix = VarType.isConstQualified() ? "&" : " const&";
 
-    const bool result = Rewrite.InsertText(InsertLoc, suffix, /*InsertAfter=*/true, /*IndentNewLines=*/true);
+    const bool failed = Rewrite.InsertText(InsertLoc, suffix, /*InsertAfter=*/true, /*IndentNewLines=*/true);
     // по документации, то true это ошибка
-    if (result)
+    if (failed){
         llvm::errs() << "Не удалось вставить квалификатор ссылки для переменной цикла '" << LoopVar->getName() << "'\n";
+        return;
+    }
 
     const std::string newTypeName =
         VarType.getUnqualifiedType().getAsString() + (suffix == " const&" ? " const&" : "&");
