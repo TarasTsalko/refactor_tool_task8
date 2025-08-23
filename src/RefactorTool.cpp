@@ -7,8 +7,6 @@
 #include "clang/Tooling/Tooling.h"
 #include "llvm/Support/CommandLine.h"
 
-#include <unordered_set>
-
 #include "RefactorTool.h"
 
 using namespace clang;
@@ -109,15 +107,40 @@ void RefactorHandler::handle_miss_override(const CXXMethodDecl *Method, Diagnost
 void RefactorHandler::handle_crange_for(const VarDecl *LoopVar, DiagnosticsEngine &Diag, SourceManager &SM) {
 
     QualType VarType = LoopVar->getType();
-    QualType PointeeType = VarType.getNonReferenceType();
-    const Type *PointeeTy = PointeeType.getTypePtrOrNull();
+    assert(!VarType->isReferenceType());
 
-    if (PointeeTy && PointeeTy->isFundamentalType())
+    // Работаем с типом без квалификаторов, чтобы проверить, фундаментальный ли он
+    const QualType UnqualifiedPointee = VarType.getUnqualifiedType();
+
+    if (UnqualifiedPointee->isFundamentalType())
         return;
 
-    // Реализуйте Ваш код ниже
-    const unsigned DiagID = Diag.getCustomDiagID(DiagnosticsEngine::Remark, "Объявлена переменная");
-    Diag.Report(LoopVar->getLocation(), DiagID);
+    const TypeSourceInfo *TSI = LoopVar->getTypeSourceInfo();
+    if (!TSI)
+        return;
+    // Получаем конец локации
+    const SourceLocation TypeEndLoc = TSI->getTypeLoc().getEndLoc();
+    if (TypeEndLoc.isInvalid())
+        return;
+
+    // Используем Lexer, чтобы получить позицию сразу после токена (с учётом пробелов, макросов и т.п.)
+    const SourceLocation InsertLoc = Lexer::getLocForEndOfToken(TypeEndLoc, 0, SM, LangOptions());
+    if (InsertLoc.isInvalid())
+        return;
+
+    // Определяем, нужно ли добавлять 'const': если тип уже const-qualified — не добавляем
+    const std::string suffix = VarType.isConstQualified() ? "&" : " const&";
+
+    const bool result = Rewrite.InsertText(InsertLoc, suffix, /*InsertAfter=*/true, /*IndentNewLines=*/true);
+    // по документации, то true это ошибка
+    if (result)
+        llvm::errs() << "Не удалось вставить квалификатор ссылки для переменной цикла '" << LoopVar->getName() << "'\n";
+
+    const std::string newTypeName =
+        VarType.getUnqualifiedType().getAsString() + (suffix == " const&" ? " const&" : "&");
+
+    const unsigned DiagID = Diag.getCustomDiagID(DiagnosticsEngine::Remark, "переменная '%0' заменена на ссылку: '%1'");
+    Diag.Report(LoopVar->getLocation(), DiagID) << LoopVar->getName() << newTypeName;
 }
 
 // todo: ниже необходимо реализовать матчеры для поиска узлов AST
