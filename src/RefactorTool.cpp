@@ -80,6 +80,129 @@ void RefactorHandler::handle_nv_dtor(const CXXDestructorDecl *Dtor, DiagnosticsE
     }
 }
 
+SourceLocation findOverrideInsertionLoc(const CXXMethodDecl *Method, const SourceManager &SM, const LangOptions &LO) {
+    SourceLocation StartLoc = Method->getNameInfo().getEndLoc();
+    SourceLocation EndLoc = Method->getSourceRange().getEnd();
+
+    CharSourceRange Range = CharSourceRange::getCharRange(StartLoc, EndLoc);
+    StringRef Text = Lexer::getSourceText(Range, SM, LO);
+
+    size_t RParenPos = Text.rfind(')');
+    if (RParenPos == StringRef::npos)
+        return SourceLocation();
+
+    SourceLocation SearchLoc = StartLoc.getLocWithOffset(RParenPos + 1);
+
+    Token Tok;
+    while (true) {
+        if (Lexer::getRawToken(SearchLoc, Tok, SM, LO, /*IgnoreWhiteSpace=*/true))
+            return SearchLoc;  // fallback
+
+        StringRef TokText =
+            Lexer::getSourceText(CharSourceRange::getTokenRange(Tok.getLocation(), Tok.getEndLoc()), SM, LO);
+
+        // Если уже есть override или final — не вставляем
+        if (TokText == "override" || TokText == "final")
+            return SourceLocation();  // уже есть
+
+        // Если это const/volatile/noexcept — пропускаем
+        if (TokText == "const" || TokText == "volatile" || TokText == "noexcept" || TokText == "throw") {
+            SearchLoc = Tok.getEndLoc();
+            continue;
+        }
+
+        // Если это =, {, ; — вставляем перед
+        if (TokText == "=" || TokText == "{" || Tok.is(tok::semi)) {
+            return Tok.getLocation();
+        }
+
+        // Если это другой идентификатор — странно, но выходим
+        break;
+    }
+
+    return SearchLoc;
+}
+
+SourceLocation findInsertionLocForDestructor(const CXXRecordDecl *Class, const SourceManager &SM,
+                                             const LangOptions &LO) {
+
+    // Получаем позицию открывающей фигурной скобки '{' тела класса
+    // Получаем позицию закрывающей фигурной скобки '}' тела класса
+    const SourceLocation LBraceLoc = Class->getBraceRange().getBegin();
+    const SourceLocation RBraceLoc = Class->getBraceRange().getEnd();
+
+    // Проверяем, что обе позиции валидны (не нулевые)
+    // Если скобки не найдены (например, класс без тела), выходим
+    if (!LBraceLoc.isValid() || !RBraceLoc.isValid())
+        return SourceLocation();
+
+    SourceLocation CurrentLoc = LBraceLoc.getLocWithOffset(1);
+    SourceLocation acessModifierLoc;
+
+    while (CurrentLoc.isValid() && CurrentLoc < RBraceLoc) {
+        Token Tok;
+        if (Lexer::getRawToken(CurrentLoc, Tok, SM, LO, /*IgnoreWhiteSpace=*/true)) {
+            break;
+        }
+
+        const StringRef text =
+            Lexer::getSourceText(CharSourceRange::getTokenRange(Tok.getLocation(), Tok.getEndLoc()), SM, LO);
+
+        if (text.find("public") != StringRef::npos || text.find("private") != StringRef::npos ||
+            text.find("protected") != StringRef::npos) {
+            const SourceLocation ColonLoc = Tok.getEndLoc();
+            Token Colon;
+            if (!Lexer::getRawToken(ColonLoc, Colon, SM, LO) && Colon.is(tok::colon)) {
+                acessModifierLoc = Colon.getEndLoc();
+            }
+        }
+
+        CurrentLoc = Tok.getEndLoc();
+    }
+
+    // Если нашли public, private, protected: — вставляем в его начало
+    if (acessModifierLoc.isValid()) {
+        return acessModifierLoc;
+    }
+
+    // Иначе — после {
+    return LBraceLoc.getLocWithOffset(1);
+}
+
+bool needsExplicitVirtualDestructor(const CXXRecordDecl *Class) {
+    if (!Class->hasDefinition())
+        return false;
+
+    for (const auto &Base : Class->bases()) {
+        const CXXRecordDecl *BaseDecl = Base.getType()->getAsCXXRecordDecl();
+        if (!BaseDecl)
+            continue;
+
+        // Ищем виртуальный деструктор в базовом классе
+        const CXXDestructorDecl *Dtor = BaseDecl->getDestructor();
+        if (Dtor && Dtor->isVirtual()) {
+            // Проверим, есть ли у текущего класса **явный** деструктор
+            for (const auto *Method : Class->methods()) {
+                if (const auto *D = dyn_cast<CXXDestructorDecl>(Method)) {
+                    if (!D->isImplicit()) {
+                        // Уже есть явный деструктор — возможно, уже помечен override?
+                        return false;
+                    }
+                }
+            }
+            // Нет явного деструктора → нужен
+            return true;
+        }
+    }
+
+    return false;
+}
+
+std::string generateDestructorDeclaration(const CXXRecordDecl *Class) {
+    std::string Name = Class->getNameAsString();
+    return "\n    ~" + Name + "() override = default;";
+}
+
 // todo: необходимо реализовать обработку случая отсутствие override
 void RefactorHandler::handle_miss_override(const CXXMethodDecl *Method, DiagnosticsEngine &Diag, SourceManager &SM) {
     const CXXRecordDecl *Class = dyn_cast<CXXRecordDecl>(Method->getDeclContext());
@@ -88,18 +211,43 @@ void RefactorHandler::handle_miss_override(const CXXMethodDecl *Method, Diagnost
 
     const auto *Destructor = dyn_cast<CXXDestructorDecl>(Method);
     unsigned DiagID;
+
     if (!Destructor || !Destructor->isImplicit()) {
         DiagID = Diag.getCustomDiagID(DiagnosticsEngine::Remark,
                                       "Объявлен переопределяет виртуальный метод, но не помечен override");
         Diag.Report(Method->getLocation(), DiagID);
-    } else {
-        DiagID = Diag.getCustomDiagID(DiagnosticsEngine::Remark,
-                                      "Класс наследуется от базового класса с виртуальным деструктором.\n"
-                                      "Деструктор должен быть явно объявлен с использованием спецификатора override.");
 
-        // DiagID = Diag.getCustomDiagID(DiagnosticsEngine::Remark, "Класс наследуется от базового класса с виртуальным
-        // деструктором.Деструктор должен быть явно объявлен с использованием спецификатора override.");
-        Diag.Report(Class->getLocation(), DiagID);
+        // Вставляем 'override'
+        const LangOptions &LO = Method->getASTContext().getLangOpts();
+        SourceLocation InsertLoc = findOverrideInsertionLoc(Method, SM, LO);
+        if (InsertLoc.isValid()) {
+            const bool failed = Rewrite.InsertText(InsertLoc, " override", true, false);
+            if (!failed) {
+                DiagID = Diag.getCustomDiagID(DiagnosticsEngine::Remark, "ключевое слово 'override' добавлено");
+                Diag.Report(Method->getLocation(), DiagID);
+            }
+            // todo: else
+        }
+
+    } else {
+        // Случай: неявный деструктор, но базовый имеет виртуальный деструктор
+        if (needsExplicitVirtualDestructor(Class)) {
+            DiagID = Diag.getCustomDiagID(DiagnosticsEngine::Remark,
+                                          "класс '%0' наследуется от базового с виртуальным деструктором, "
+                                          "но не объявляет деструктор явно. Добавлен явный деструктор с override.");
+            Diag.Report(Class->getLocation(), DiagID) << Class->getName();
+        }
+        const LangOptions &LO = Method->getASTContext().getLangOpts();
+        SourceLocation InsertLoc = findInsertionLocForDestructor(Class, SM, LO);
+        if (InsertLoc.isValid()) {
+            const std::string Decl = generateDestructorDeclaration(Class);
+            bool failed = Rewrite.InsertText(InsertLoc, Decl, true, false);
+            if (!failed) {
+                DiagID =
+                    Diag.getCustomDiagID(DiagnosticsEngine::Remark, "явный деструктор с override и = default добавлен");
+                Diag.Report(Class->getLocation(), DiagID);
+            }
+        }
     }
 }
 
