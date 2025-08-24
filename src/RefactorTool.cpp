@@ -1,13 +1,11 @@
-#include "clang/ASTMatchers/ASTMatchers.h"
 #include "clang/ASTMatchers/ASTMatchFinder.h"
+#include "clang/ASTMatchers/ASTMatchers.h"
 #include "clang/Frontend/FrontendActions.h"
-#include "clang/Tooling/CommonOptionsParser.h"
-#include "clang/Tooling/Tooling.h"
-#include "clang/Tooling/Refactoring.h"
 #include "clang/Rewrite/Core/Rewriter.h"
+#include "clang/Tooling/CommonOptionsParser.h"
+#include "clang/Tooling/Refactoring.h"
+#include "clang/Tooling/Tooling.h"
 #include "llvm/Support/CommandLine.h"
-
-#include <unordered_set>
 
 #include "RefactorTool.h"
 
@@ -17,13 +15,13 @@ using namespace clang::tooling;
 
 static llvm::cl::OptionCategory ToolCategory("refactor-tool options");
 
-// Метод run вызывается для каждого совпадения с матчем. 
+// Метод run вызывается для каждого совпадения с матчем.
 // Мы проверяем тип совпадения по bind-именам и применяем рефакторинг.
 void RefactorHandler::run(const MatchFinder::MatchResult &Result) {
-    auto& Diag = Result.Context->getDiagnostics();
-    auto& SM = *Result.SourceManager; // Получаем SourceManager для проверки isInMainFile
-    
-    if (const auto *Dtor = Result.Nodes.getNodeAs<CXXDestructorDecl>("classDecl")) {
+    auto &Diag = Result.Context->getDiagnostics();
+    auto &SM = *Result.SourceManager;  // Получаем SourceManager для проверки isInMainFile
+
+    if (const auto *Dtor = Result.Nodes.getNodeAs<CXXDestructorDecl>("no_virtual_dtor")) {
         handle_nv_dtor(Dtor, Diag, SM);
     }
 
@@ -37,44 +35,193 @@ void RefactorHandler::run(const MatchFinder::MatchResult &Result) {
     }
 }
 
-//todo: необходимо реализовать обработку случая невиртуального деструктора
-void RefactorHandler::handle_nv_dtor(const CXXDestructorDecl *Dtor,
-                            DiagnosticsEngine &Diag,
-                            SourceManager &SM) {
-    //Реализуйте Ваш код ниже
-    const unsigned DiagID = Diag.getCustomDiagID(
-            DiagnosticsEngine::Remark,
-            "Объявлен деструктор"
-        );
-    Diag.Report(Dtor->getLocation(), DiagID);
+SourceLocation findOverrideInsertionLoc(const CXXMethodDecl *Method, const SourceManager &SM, const LangOptions &LO) {
+    SourceLocation StartLoc = Method->getNameInfo().getEndLoc();
+    SourceLocation EndLoc = Method->getSourceRange().getEnd();
+
+    CharSourceRange Range = CharSourceRange::getCharRange(StartLoc, EndLoc);
+    StringRef Text = Lexer::getSourceText(Range, SM, LO);
+
+    const size_t RParenPos = Text.rfind(')');
+    if (RParenPos == StringRef::npos)
+        return SourceLocation();
+
+    SourceLocation SearchLoc = StartLoc.getLocWithOffset(RParenPos + 1);
+
+    Token Tok;
+    while (true) {
+        if (Lexer::getRawToken(SearchLoc, Tok, SM, LO, /*IgnoreWhiteSpace=*/true))
+            return SearchLoc;
+
+        const StringRef TokText =
+            Lexer::getSourceText(CharSourceRange::getTokenRange(Tok.getLocation(), Tok.getEndLoc()), SM, LO);
+
+        // Если уже есть override или final — не вставляем
+        if (TokText == "override" || TokText == "final")
+            return SourceLocation();  // уже есть
+
+        // Если это const/volatile/noexcept — пропускаем
+        if (TokText == "const" || TokText == "volatile" || TokText == "noexcept" || TokText == "throw") {
+            SearchLoc = Tok.getEndLoc();
+            continue;
+        }
+
+        // Если это =, {, ; — вставляем перед
+        if (TokText == "=" || TokText == "{" || Tok.is(tok::semi)) {
+            return Tok.getLocation();
+        }
+        break;
+    }
+
+    return SearchLoc;
 }
 
-//todo: необходимо реализовать обработку случая отсутствие override
-void RefactorHandler::handle_miss_override(const CXXMethodDecl *Method,
-                            DiagnosticsEngine &Diag,
-                            SourceManager &SM) {
-    //Реализуйте Ваш код ниже
-    const unsigned DiagID = Diag.getCustomDiagID(
-            DiagnosticsEngine::Remark,
-            "Объявлен метод"
-        );
-    Diag.Report(Method->getLocation(), DiagID);
+// todo: необходимо реализовать обработку случая невиртуального деструктора
+void RefactorHandler::handle_nv_dtor(const CXXDestructorDecl *Dtor, DiagnosticsEngine &Diag, SourceManager &SM) {
+
+    const auto *Parent = Dtor->getParent();
+
+    for (const auto &BaseSpecifier : Parent->bases()) {
+        const Type *BaseType = BaseSpecifier.getType().getTypePtrOrNull();
+        if (!BaseType)
+            continue;
+
+        const CXXRecordDecl *BaseRecord = BaseType->getAsCXXRecordDecl();
+        if (!BaseRecord || !BaseRecord->hasDefinition())
+            continue;
+
+        const CXXDestructorDecl *BaseDtor = BaseRecord->getDestructor();
+
+        // Проверяем, виртуальный ли деструктор у базового класса
+        const bool isVirtual = BaseDtor && BaseDtor->isVirtual();
+
+        if (isVirtual)
+            continue;
+
+        const SourceLocation Loc = BaseRecord->getLocation();
+        if (Loc.isInvalid())
+            continue;
+
+        // Используем offset как уникальный идентификатор
+        const unsigned RawLoc = Loc.getRawEncoding();
+
+        // Проверяем, не вывели ли мы уже предупреждение для этого базового класса
+        if (virtualDtorLocations.find(RawLoc) != virtualDtorLocations.end())
+            continue;  // уже обработано
+
+        // Добавляем в set, чтобы не обрабатывать снова
+        virtualDtorLocations.insert(RawLoc);
+
+        if (BaseDtor && !BaseDtor->isImplicit()) {
+            // Деструктор есть, но не virtual → добавляем `virtual` перед ним
+            SourceLocation DtorStartLoc = BaseDtor->getBeginLoc();
+            if (DtorStartLoc.isValid()) {
+                // Вставляем `virtual ` в начало объявления деструктора
+                const bool failed = Rewrite.InsertText(BaseDtor->getBeginLoc(), "virtual ", /*InsertAfter=*/false);
+                if (failed) {
+                    llvm::errs() << "Ошибка вставки 'virtual' в деструктор класса '" << BaseRecord->getName() << "'\n";
+                    return;
+                }
+            }
+        }
+
+        unsigned DiagID = Diag.getCustomDiagID(DiagnosticsEngine::Remark,
+                                               "базовый класс '%0' не имеет виртуального деструктора, что может "
+                                               "привести к undefined behaviour при удалении через базовый указатель");
+
+        Diag.Report(Loc, DiagID) << BaseRecord->getName();
+    }
 }
 
-//todo: необходимо реализовать обработку случая отсутствие & в range-for
-void RefactorHandler::handle_crange_for(const VarDecl *LoopVar,
-                                        DiagnosticsEngine &Diag,
-                                        SourceManager &SM){
-    // Реализуйте Ваш код ниже
-    const unsigned DiagID = Diag.getCustomDiagID(
-            DiagnosticsEngine::Remark,
-            "Объявлена переменная"
-        );
-    Diag.Report(LoopVar->getLocation(), DiagID);
+// todo: необходимо реализовать обработку случая отсутствие override
+void RefactorHandler::handle_miss_override(const CXXMethodDecl *Method, DiagnosticsEngine &Diag, SourceManager &SM) {
+    const CXXRecordDecl *Class = dyn_cast<CXXRecordDecl>(Method->getDeclContext());
+    if (!Class || !Class->hasDefinition())
+        return;
+
+    const auto *Destructor = dyn_cast<CXXDestructorDecl>(Method);
+    unsigned DiagID;
+
+    if (!Destructor) {
+        DiagID = Diag.getCustomDiagID(DiagnosticsEngine::Remark,
+                                      "Объявлен переопределяет виртуальный метод, но не помечен override");
+        Diag.Report(Method->getLocation(), DiagID);
+
+        // Вставляем 'override'
+        const LangOptions &LO = Method->getASTContext().getLangOpts();
+        const SourceLocation InsertLoc = findOverrideInsertionLoc(Method, SM, LO);
+        if (InsertLoc.isValid()) {
+            std::string TextToInsert = " override";
+
+            // Проверим, что идёт сразу после позиции вставки
+            Token NextToken;
+            if (!Lexer::getRawToken(InsertLoc, NextToken, SM, LO, /*IgnoreWhitespace*/ true)) {
+                StringRef NextText = Lexer::getSourceText(
+                    CharSourceRange::getTokenRange(NextToken.getLocation(), NextToken.getEndLoc()), SM, LO);
+
+                // Если дальше {, =, ; — добавим пробел после override
+                if (NextText == "{" || NextText == "=" || NextToken.is(tok::semi)) {
+                    TextToInsert += " ";
+                }
+            }
+
+            // Вставляем ПЕРЕД следующим токеном (например, перед {)
+            const bool failed = Rewrite.InsertText(InsertLoc, TextToInsert, /*InsertAfter=*/false);
+            if (!failed) {
+                DiagID = Diag.getCustomDiagID(DiagnosticsEngine::Remark, "ключевое слово 'override' добавлено");
+                Diag.Report(Method->getLocation(), DiagID);
+            } else {
+                llvm::errs() << "Ошибка: не удалось вставить 'override' в метод '" << Method->getNameAsString()
+                             << "'\n";
+            }
+        }
+    }
 }
 
-//todo: ниже необходимо реализовать матчеры для поиска узлов AST
-//note: синтаксис написания матчеров точно такой же как и для использования clang-query
+// todo: необходимо реализовать обработку случая отсутствие & в range-for
+void RefactorHandler::handle_crange_for(const VarDecl *LoopVar, DiagnosticsEngine &Diag, SourceManager &SM) {
+
+    QualType VarType = LoopVar->getType();
+    assert(!VarType->isReferenceType());
+
+    // Работаем с типом без квалификаторов, чтобы проверить, фундаментальный ли он
+    const QualType UnqualifiedPointee = VarType.getUnqualifiedType();
+
+    if (UnqualifiedPointee->isFundamentalType())
+        return;
+
+    const TypeSourceInfo *TSI = LoopVar->getTypeSourceInfo();
+    if (!TSI)
+        return;
+    // Получаем конец локации
+    const SourceLocation TypeEndLoc = TSI->getTypeLoc().getEndLoc();
+    if (TypeEndLoc.isInvalid())
+        return;
+
+    // Используем Lexer, чтобы получить позицию сразу после токена (с учётом пробелов, макросов и т.п.)
+    const SourceLocation InsertLoc = Lexer::getLocForEndOfToken(TypeEndLoc, 0, SM, LangOptions());
+    if (InsertLoc.isInvalid())
+        return;
+
+    // Определяем, нужно ли добавлять 'const': если тип уже const-qualified — не добавляем
+    const std::string suffix = VarType.isConstQualified() ? "&" : " const&";
+
+    const bool failed = Rewrite.InsertText(InsertLoc, suffix, /*InsertAfter=*/true, /*IndentNewLines=*/true);
+    // по документации, то true это ошибка
+    if (failed) {
+        llvm::errs() << "Не удалось вставить квалификатор ссылки для переменной цикла '" << LoopVar->getName() << "'\n";
+        return;
+    }
+
+    const std::string newTypeName =
+        VarType.getUnqualifiedType().getAsString() + (suffix == " const&" ? " const&" : "&");
+
+    const unsigned DiagID = Diag.getCustomDiagID(DiagnosticsEngine::Remark, "переменная '%0' заменена на ссылку: '%1'");
+    Diag.Report(LoopVar->getLocation(), DiagID) << LoopVar->getName() << newTypeName;
+}
+
+// todo: ниже необходимо реализовать матчеры для поиска узлов AST
+// note: синтаксис написания матчеров точно такой же как и для использования clang-query
 /*
     Пример того, как может выглядеть реализация:
     auto AllClassesMatcher()
@@ -82,22 +229,26 @@ void RefactorHandler::handle_crange_for(const VarDecl *LoopVar,
         return cxxRecordDecl().bind("classDecl");
     }
 */
-auto NvDtorMatcher()
-{
-    //todo: замените код ниже, на свою реализацию, необходимо реализовать матчеры для поиска невиртуальных деструкторов
-    return cxxDestructorDecl().bind("classDecl");
+
+auto NvDtorMatcher() {
+    return cxxDestructorDecl(isExpansionInMainFile(),           // только в основном файле
+                             ofClass(cxxRecordDecl(hasAnyBase(  // есть хотя бы один базовый класс
+                                 anyOf(isPublic(), isProtected(), isPrivate())))))
+        .bind("no_virtual_dtor");
 }
 
-auto NoOverrideMatcher()
-{
-    //todo: замените код ниже, на свою реализацию, необходимо реализовать матчеры для поиска методов без override
-    return cxxMethodDecl().bind("methodDecl");
+auto NoOverrideMatcher() {
+
+    return cxxMethodDecl(isExpansionInMainFile(), isOverride(), unless(hasAttr(attr::Override)), isDefinition(),
+                         ofClass(cxxRecordDecl(isDefinition(), unless(isImplicit()), unless(isTemplateInstantiation()),
+                                               unless(isLambda()))))
+        .bind("methodDecl");
 }
 
-auto NoRefConstVarInRangeLoopMatcher()
-{
-    //todo: замените код ниже, на свою реализацию, необходимо реализовать матчеры для поиска range-for без &
-    return varDecl().bind("VarDecl");
+auto NoRefConstVarInRangeLoopMatcher() {
+    // todo: замените код ниже, на свою реализацию, необходимо реализовать матчеры для поиска range-for без &
+    return cxxForRangeStmt(isExpansionInMainFile(),
+                           hasLoopVariable(varDecl(hasType(qualType(unless(referenceType())))).bind("VarDecl")));
 }
 
 // Конструктор принимает Rewriter для изменения кода.
@@ -109,22 +260,16 @@ ComplexConsumer::ComplexConsumer(Rewriter &Rewrite) : Handler(Rewrite) {
 }
 
 // Метод HandleTranslationUnit вызывается для каждого файла.
-void ComplexConsumer::HandleTranslationUnit(ASTContext &Context) {
-    Finder.matchAST(Context);
-}
+void ComplexConsumer::HandleTranslationUnit(ASTContext &Context) { Finder.matchAST(Context); }
 
-
-std::unique_ptr<ASTConsumer> CodeRefactorAction::CreateASTConsumer(CompilerInstance &CI,
-                                                StringRef file) {
+std::unique_ptr<ASTConsumer> CodeRefactorAction::CreateASTConsumer(CompilerInstance &CI, StringRef file) {
     RewriterForCodeRefactor.setSourceMgr(CI.getSourceManager(), CI.getLangOpts());
-    return std::make_unique<ComplexConsumer>(
-        RewriterForCodeRefactor);
+    return std::make_unique<ComplexConsumer>(RewriterForCodeRefactor);
 }
 
-bool CodeRefactorAction::BeginSourceFileAction( CompilerInstance &CI) {
-// Инициализируем Rewriter для рефакторинга.
-RewriterForCodeRefactor.setSourceMgr(CI.getSourceManager(),
-                                        CI.getLangOpts());
+bool CodeRefactorAction::BeginSourceFileAction(CompilerInstance &CI) {
+    // Инициализируем Rewriter для рефакторинга.
+    RewriterForCodeRefactor.setSourceMgr(CI.getSourceManager(), CI.getLangOpts());
     return true;  // Возвращаем true, чтобы продолжить обработку файла.
 }
 
@@ -134,7 +279,6 @@ void CodeRefactorAction::EndSourceFileAction() {
         llvm::errs() << "Error applying changes to files.\n";
     }
 }
-
 
 int main(int argc, const char **argv) {
     // Парсер опций: Обрабатывает флаги командной строки, компиляционные базы данных.
