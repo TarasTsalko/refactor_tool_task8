@@ -42,7 +42,7 @@ SourceLocation findOverrideInsertionLoc(const CXXMethodDecl *Method, const Sourc
     CharSourceRange Range = CharSourceRange::getCharRange(StartLoc, EndLoc);
     StringRef Text = Lexer::getSourceText(Range, SM, LO);
 
-    size_t RParenPos = Text.rfind(')');
+    const size_t RParenPos = Text.rfind(')');
     if (RParenPos == StringRef::npos)
         return SourceLocation();
 
@@ -51,9 +51,9 @@ SourceLocation findOverrideInsertionLoc(const CXXMethodDecl *Method, const Sourc
     Token Tok;
     while (true) {
         if (Lexer::getRawToken(SearchLoc, Tok, SM, LO, /*IgnoreWhiteSpace=*/true))
-            return SearchLoc;  // fallback
+            return SearchLoc;
 
-        StringRef TokText =
+        const StringRef TokText =
             Lexer::getSourceText(CharSourceRange::getTokenRange(Tok.getLocation(), Tok.getEndLoc()), SM, LO);
 
         // Если уже есть override или final — не вставляем
@@ -70,8 +70,6 @@ SourceLocation findOverrideInsertionLoc(const CXXMethodDecl *Method, const Sourc
         if (TokText == "=" || TokText == "{" || Tok.is(tok::semi)) {
             return Tok.getLocation();
         }
-
-        // Если это другой идентификатор — странно, но выходим
         break;
     }
 
@@ -149,14 +147,31 @@ void RefactorHandler::handle_miss_override(const CXXMethodDecl *Method, Diagnost
 
         // Вставляем 'override'
         const LangOptions &LO = Method->getASTContext().getLangOpts();
-        SourceLocation InsertLoc = findOverrideInsertionLoc(Method, SM, LO);
+        const SourceLocation InsertLoc = findOverrideInsertionLoc(Method, SM, LO);
         if (InsertLoc.isValid()) {
-            const bool failed = Rewrite.InsertText(InsertLoc, " override", true, false);
+            std::string TextToInsert = " override";
+
+            // Проверим, что идёт сразу после позиции вставки
+            Token NextToken;
+            if (!Lexer::getRawToken(InsertLoc, NextToken, SM, LO, /*IgnoreWhitespace*/ true)) {
+                StringRef NextText = Lexer::getSourceText(
+                    CharSourceRange::getTokenRange(NextToken.getLocation(), NextToken.getEndLoc()), SM, LO);
+
+                // Если дальше {, =, ; — добавим пробел после override
+                if (NextText == "{" || NextText == "=" || NextToken.is(tok::semi)) {
+                    TextToInsert += " ";
+                }
+            }
+
+            // Вставляем ПЕРЕД следующим токеном (например, перед {)
+            const bool failed = Rewrite.InsertText(InsertLoc, TextToInsert, /*InsertAfter=*/false);
             if (!failed) {
                 DiagID = Diag.getCustomDiagID(DiagnosticsEngine::Remark, "ключевое слово 'override' добавлено");
                 Diag.Report(Method->getLocation(), DiagID);
+            } else {
+                llvm::errs() << "Ошибка: не удалось вставить 'override' в метод '" << Method->getNameAsString()
+                             << "'\n";
             }
-            // todo: else
         }
     }
 }
