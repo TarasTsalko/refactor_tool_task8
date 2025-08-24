@@ -118,8 +118,10 @@ void RefactorHandler::handle_nv_dtor(const CXXDestructorDecl *Dtor, DiagnosticsE
             if (DtorStartLoc.isValid()) {
                 // Вставляем `virtual ` в начало объявления деструктора
                 const bool failed = Rewrite.InsertText(BaseDtor->getBeginLoc(), "virtual ", /*InsertAfter=*/false);
-                if (failed)
+                if (failed) {
                     llvm::errs() << "Ошибка вставки 'virtual' в деструктор класса '" << BaseRecord->getName() << "'\n";
+                    return;
+                }
             }
         }
 
